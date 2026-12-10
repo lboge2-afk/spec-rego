@@ -15,7 +15,7 @@
 import { InternalError } from './errors.js';
 import { num } from './number.js';
 import { matchOf, nodeOf } from './registry.js';
-import { arrayOf, equal, isArray, isObject, isSet, objectOf, setOf } from './value.js';
+import { arrayOf, compare, equal, holds, isArray, isObject, isSet, objectOf, setOf } from './value.js';
 
 function evaluatorOf(kind) {
   const run = nodeOf(kind);
@@ -61,9 +61,53 @@ function* evalCollection(term, env) {
 
 const COLLECTIONS = new Set(['ArrayTerm', 'ObjectTerm', 'SetTerm']);
 
+
+// L015-compare (shared core): `lt`, `lte`, `gt`, `gte` over OPA's total order. The head's simple
+// builtin path leaves these undefined for composite operands; OPA v1.23.0 orders every pair of
+// values, so the comparison calls are answered here, where every evaluation funnels through.
+const ORDER_TEST = { lt: (c) => c < 0, lte: (c) => c <= 0, gt: (c) => c > 0, gte: (c) => c >= 0 };
+
+function isCompareOrderCall(term) {
+  return term.kind === 'Call' && term.target?.kind === 'builtin' && ORDER_TEST[term.target.name] !== undefined;
+}
+
+function* evalCompareOrderArgs(terms, env, index = 0, acc = []) {
+  if (index === terms.length) {
+    yield [acc, env];
+    return;
+  }
+  for (const [val, e] of evaluate(terms[index], env)) {
+    yield* evalCompareOrderArgs(terms, e, index + 1, [...acc, val]);
+  }
+}
+
+function* evaluateCompareOrder(node, env) {
+  const arity = 2;
+  const hasOut = node.args.length === arity + 1;
+  if (node.args.length !== arity && !hasOut) return;
+  const inputTerms = hasOut ? node.args.slice(0, arity) : node.args;
+  const outputTerm = hasOut ? node.args[arity] : null;
+  for (const [vals, e] of evalCompareOrderArgs(inputTerms, env)) {
+    const value = ORDER_TEST[node.target.name](compare(vals[0], vals[1]));
+    if (outputTerm === null) {
+      yield [value, e];
+      continue;
+    }
+    for (const e2 of match(outputTerm, value, e)) yield [true, e2];
+  }
+}
+
+
+/** The envs under which a bare ordered-comparison expression holds (L015-compare). */
+function* evalCompareOrderExpr(node, env) {
+  for (const [value, e] of evaluateCompareOrder(node, env)) if (holds(value)) yield e;
+}
+
+
 /** The [value, env] pairs of `term` under `env`. */
 export function evaluate(term, env) {
   if (COLLECTIONS.has(term.kind)) return evalCollection(term, env);
+  if (isCompareOrderCall(term)) return evaluateCompareOrder(term, env);
   return evaluatorOf(term.kind)(term, env);
 }
 
@@ -203,6 +247,10 @@ function* evalWith(literal, env) {
 export function evalLiteral(literal, env) {
   if (literal.with.length > 0) return evalWith(literal, env);
   if (literal.negated) return evalNot(literal, env);
+  if (literal.kind === 'Expr' && isCompareOrderCall(literal.term)) return evalCompareOrderExpr(literal.term, env);
+  if (false && literal.kind === 'Expr' && isUnifyCall(literal.term, 'eq')) {
+    return (function* () { for (const [v, e] of evaluateUnify(literal.term, env)) if (holds(v)) yield e; })();
+  }
   if (literal.kind === 'Some') return [env];
   if (literal.kind === 'SomeIn') return evalSomeIn(literal, env);
   if (literal.kind === 'Every') return evalEvery(literal, env);
